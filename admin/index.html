@@ -399,6 +399,7 @@
     .panel-head .sub { display: block; font-size: 13px; font-weight: 400; color: var(--muted); margin-top: 2px; }
     .panel-body { padding: 14px 16px calc(28px + env(safe-area-inset-bottom)); }
     .p-sec { margin: 0 0 20px; }
+    .p-actions { margin-top: 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .p-sec > h4 { font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); margin: 0 0 8px; }
     .p-kv { display: grid; grid-template-columns: minmax(110px, 38%) 1fr; gap: 5px 12px; font-size: 15px; margin: 0; }
     .p-kv dt { color: var(--muted); }
@@ -1503,6 +1504,84 @@
       return el('button', { type: 'button', class: 'link', text: 'Reset password…', onclick: function () { openAccountsFor(login); } });
     }
 
+    // ---- Free access (admin_set_household_complimentary, sql/subscriptions/01) --
+    // Turns the household's complimentary flag on or off. The app reads it on
+    // its next subscription check; no app change. A store subscription is NOT
+    // cancelled by this: Apple / Google keep billing until the user cancels.
+    function freeAccessControls(p, sr) {
+      var on = !!(sr && sr.complimentary);
+      return el('div', { class: 'p-actions' },
+        el('button', {
+          type: 'button', class: 'btn ' + (on ? 'danger-outline' : 'success'),
+          text: on ? 'Turn off free access…' : 'Give free access…',
+          disabled: p.saving ? 'disabled' : null,
+          onclick: function () { setFreeAccess(p, !on); }
+        }),
+        p.saving ? el('span', { class: 'p-none', text: ' Saving…' }) : null);
+    }
+    function todayText() {
+      return new Date().toLocaleDateString('en-SG', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Singapore' });
+    }
+    function storeStillBills(sr) {
+      if (!sr || !sr.store) return false;
+      if (String(sr.environment || '').toUpperCase() === 'SANDBOX') return false;
+      return (sr.status === 'trial' || sr.status === 'active') && sr.will_renew !== false;
+    }
+    async function setFreeAccess(p, turnOn) {
+      var r = p.row;
+      var sr = p.data && p.data.subscription && p.data.subscription.row;
+      var household = r.household_name || 'this household';
+      var reason = el('input', { type: 'text', id: 'free-reason', maxlength: '200',
+        placeholder: turnOn ? 'e.g. friend of the founder, partner demo' : 'e.g. trial period over' });
+      var body = [];
+      if (turnOn) {
+        body.push('Everyone in ' + household + ' gets full access with nothing to pay. The app shows “Complimentary” the next time they open it (closing and reopening it is quickest).');
+        if (storeStillBills(sr)) {
+          body.push(el('p', { class: 'notice error', text: 'This household has a ' + (storeName(sr.store) || 'store') + ' ' +
+            (sr.status === 'trial' ? 'free trial that will turn into a paid subscription' : 'paid subscription that keeps renewing') +
+            '. Free access does not cancel it: ask them to cancel it in their ' + (sr.store === 'PLAY_STORE' ? 'Play Store' : 'App Store') +
+            ' subscriptions. Only ' + (sr.store === 'PLAY_STORE' ? 'Google' : 'Apple') + ' can refund past charges.' }));
+        }
+      } else {
+        body.push(household + ' goes back to its store plan. If they have no active trial or subscription, the app asks them to subscribe the next time they open it.');
+      }
+      body.push(el('label', { class: 'field', for: 'free-reason', text: 'Why (kept on the record)' }));
+      body.push(reason);
+      var go = await ask({
+        title: turnOn ? 'Give ' + household + ' free access?' : 'Turn off free access for ' + household + '?',
+        body: body,
+        actions: [
+          { label: 'Cancel', kind: 'muted', value: false },
+          { label: turnOn ? 'Give free access' : 'Turn off free access', kind: turnOn ? 'success' : 'danger', value: true }
+        ]
+      });
+      if (!go) return;
+      var why = reason.value.trim() || 'no reason given';
+      var record = (turnOn ? 'granted ' : 'ended ') + todayText() + ' (admin page): ' + why;
+      p.saving = true;
+      renderPanel();
+      try {
+        var res = await sb.rpc('admin_set_household_complimentary',
+          { p_household_id: r.household_id, p_complimentary: turnOn, p_reason: record });
+        if (res.error) throw res.error;
+        if (!res.data || res.data.ok !== true) {
+          throw new Error(res.data && res.data.reason === 'not_admin' ? 'This login is not an app admin.'
+            : res.data && res.data.reason === 'no_household' ? 'This household no longer exists.' : 'It did not save. Try again.');
+        }
+        await tell(turnOn ? 'Free access is on' : 'Free access is off',
+          turnOn ? household + ' now has free access.' : household + ' no longer has free access.');
+      } catch (err) {
+        await tell('Could not change free access', isMissingFunction(err)
+          ? 'Run sql/subscriptions/01_schema_subscription_model.sql first (it adds admin_set_household_complimentary).'
+          : errorText(err));
+      } finally {
+        p.saving = false;
+      }
+      // Fresh numbers in the panel and the list behind it.
+      if (state.users.panel === p) openUserPanel(r);
+      loadUsers().then(render);
+    }
+
     function renderPanel() {
       var p = state.users.panel;
       if (!p) return;
@@ -1582,7 +1661,7 @@
           ['Complimentary', sr.complimentary ? (sr.complimentary_reason || 'yes') : null],
           ['Billing issue', sr.billing_issue_sgt ? 'since ' + sgtText(sr.billing_issue_sgt) : null],
           ['Row created', sgtText(sr.started_sgt)]
-        ]) : el('div', { class: 'p-none', text: 'No trial started (no subscription row).' })));
+        ]) : el('div', { class: 'p-none', text: 'No trial started (no subscription row).' }), freeAccessControls(p, sr)));
       } else body.appendChild(pSec('Plan', sectionFailed(S)));
 
       // Partner code
